@@ -62,7 +62,7 @@ namespace {
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
     uint32_t g_AirTicks = 0;
-    bool g_LoggedMidair = false;
+    bool g_LoggedP1 = false;
 
     struct PadInput {
         uint64_t buttons;
@@ -114,16 +114,26 @@ namespace {
         return { 0, 0, 0, 0 };
     }
 
-    void ScanStruct(const char* label, uintptr_t base, uintptr_t maxOff) {
-        if (!IsValidHeapPtr(base)) return;
+    void DumpP1AndP2High(uintptr_t p1, uintptr_t p2) {
         char buf[160];
-        for (uintptr_t off = 0x0; off <= maxOff; off += 0x4) {
-            float val = *reinterpret_cast<float*>(base + off);
-            if (val > 0.15f && val < 3.20f && val != 0.300f && val != 0.500f && val != 0.550f &&
-                val != 0.800f && val != 1.000f && val != 1.550f && val != 2.000f) {
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] TIMER_SCAN %s+0x%llx = %.4f",
-                              label, static_cast<unsigned long long>(off), static_cast<double>(val));
-                LogToZALog(buf);
+        if (IsValidHeapPtr(p1)) {
+            for (uintptr_t off = 0x0; off <= 0x600; off += 0x4) {
+                float val = *reinterpret_cast<float*>(p1 + off);
+                if (val > 1.50f && val < 2.95f && val != 2.000f) {
+                    std::snprintf(buf, sizeof(buf), "[GokuFlight] P1_SCAN p1+0x%llx = %.4f",
+                                  static_cast<unsigned long long>(off), static_cast<double>(val));
+                    LogToZALog(buf);
+                }
+            }
+        }
+        if (IsValidHeapPtr(p2)) {
+            for (uintptr_t off = 0x800; off <= 0xC00; off += 0x4) {
+                float val = *reinterpret_cast<float*>(p2 + off);
+                if (val > 1.50f && val < 2.95f && val != 2.000f) {
+                    std::snprintf(buf, sizeof(buf), "[GokuFlight] P2HI_SCAN p2+0x%llx = %.4f",
+                                  static_cast<unsigned long long>(off), static_cast<double>(val));
+                    LogToZALog(buf);
+                }
             }
         }
     }
@@ -165,10 +175,10 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Ready (p3+0x94 0.5f Midair Clamp + Fast Scan)");
+        LogToZALog("[GokuFlight] Smooth Climb Restored + p2+0x7e4 Lock + P1 Scan");
 
         while (true) {
-            svcSleepThread(1'000'000); // ~1-3ms per tick
+            svcSleepThread(1'000'000);
 
             const PadInput pad = PollAllControllers();
 
@@ -177,7 +187,7 @@ namespace {
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
                 g_AirTicks = 0;
-                g_LoggedMidair = false;
+                g_LoggedP1 = false;
                 if (g_FlightEnabled) {
                     g_CachedGlobalOffset = 0;
                     LogToZALog("[GokuFlight] Flight ON");
@@ -192,24 +202,21 @@ namespace {
             }
 
             PlayerStructs ps = ResolvePlayerStructs(mainBase);
-            if (!IsValidHeapPtr(ps.p3)) {
+            if (!IsValidHeapPtr(ps.p2) || !IsValidHeapPtr(ps.p3)) {
                 continue;
             }
 
-            // Clamp p3 + 0x94 at 0.5f once airborne so liftoff isn't blocked AND it never hits 3.0s!
-            float* airTimer = reinterpret_cast<float*>(ps.p3 + 0x94);
-            if (*airTimer > 0.50f) {
-                *airTimer = 0.50f;
-            }
+            // Leave p3 + 0x94 completely untouched so he climbs smoothly with zero ground-snap!
+            // Reset p2 + 0x7e4 (saw 0.1504 -> 1.2375 midair)
+            *reinterpret_cast<float*>(ps.p2 + 0x7e4) = 0.0f;
 
-            // Backup scan at 350 ticks (~1.0s real time) across p0, p1, p2, p3
-            g_AirTicks++;
-            if (g_AirTicks >= 350 && !g_LoggedMidair) {
-                g_LoggedMidair = true;
-                ScanStruct("p0", ps.p0, 0x400);
-                ScanStruct("p1", ps.p1, 0x400);
-                ScanStruct("p2", ps.p2, 0x800);
-                ScanStruct("p3", ps.p3, 0x400);
+            // At ~2.2 seconds of continuous climb (135 ticks), log any 1.50..2.95s timer in p1 or p2+0x800..0xC00
+            if (pad.buttons & BTN_B) {
+                g_AirTicks++;
+            }
+            if (g_AirTicks >= 135 && !g_LoggedP1) {
+                g_LoggedP1 = true;
+                DumpP1AndP2High(ps.p1, ps.p2);
             }
 
             const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;

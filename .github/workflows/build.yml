@@ -1,0 +1,26 @@
+name: Build GokuFlight subsdk9
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile subsdk9
+        run: |
+          source /etc/profile.d/devkit-env.sh
+          make -j$(nproc)
+
+      - name: Upload subsdk9 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GokuFlight-subsdk9
+          path: deploy/**/exefs/subsdk9

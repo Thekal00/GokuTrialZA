@@ -4,7 +4,11 @@
 #include <cstring>
 
 namespace nn::hid {
-    struct NpadBaseState {
+    // Distinct structs so C++ mangles exact symbols implemented in lasrecomp.exe:
+    // _ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj
+    // _ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj
+    // _ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj
+    struct NpadFullKeyState {
         int64_t mSamplingNumber;
         uint64_t mButtons;
         int32_t mAnalogStickLX;
@@ -15,13 +19,31 @@ namespace nn::hid {
         uint32_t _pad;
     };
 
-    using NpadFullKeyState  = NpadBaseState;
-    using NpadHandheldState = NpadBaseState;
-    using NpadJoyDualState  = NpadBaseState;
+    struct NpadHandheldState {
+        int64_t mSamplingNumber;
+        uint64_t mButtons;
+        int32_t mAnalogStickLX;
+        int32_t mAnalogStickLY;
+        int32_t mAnalogStickRX;
+        int32_t mAnalogStickRY;
+        uint32_t mAttributes;
+        uint32_t _pad;
+    };
 
-    int GetNpadStates(NpadFullKeyState* outStates, int count, const uint32_t& npadId);
-    int GetNpadStates(NpadHandheldState* outStates, int count, const uint32_t& npadId);
-    int GetNpadStates(NpadJoyDualState* outStates, int count, const uint32_t& npadId);
+    struct NpadJoyDualState {
+        int64_t mSamplingNumber;
+        uint64_t mButtons;
+        int32_t mAnalogStickLX;
+        int32_t mAnalogStickLY;
+        int32_t mAnalogStickRX;
+        int32_t mAnalogStickRY;
+        uint32_t mAttributes;
+        uint32_t _pad;
+    };
+
+    void GetNpadState(NpadFullKeyState* outState, const uint32_t& npadId);
+    void GetNpadState(NpadHandheldState* outState, const uint32_t& npadId);
+    void GetNpadState(NpadJoyDualState* outState, const uint32_t& npadId);
 }
 
 namespace nn::os {
@@ -36,24 +58,6 @@ namespace nn::os {
     void SleepThread(int64_t nanoSeconds);
 }
 
-namespace nn::fs {
-    struct FileHandle {
-        void* handle;
-    };
-
-    enum OpenMode {
-        OpenMode_Read   = 1 << 0,
-        OpenMode_Write  = 1 << 1,
-        OpenMode_Append = 1 << 2,
-    };
-
-    Result MountSdCardForDebug(const char* name);
-    Result CreateFile(const char* path, int64_t size);
-    Result OpenFile(FileHandle* outFile, const char* path, int mode);
-    Result WriteFile(FileHandle file, int64_t offset, const void* buffer, size_t size, const int& option);
-    void CloseFile(FileHandle file);
-}
-
 namespace {
     // Verified v2.0.2 (BID=BCE5D5393B5AA3A8) player base pointer
     constexpr uintptr_t OFFSET_PLAYER_BASE_PTR = 0x047D27A0;
@@ -63,49 +67,33 @@ namespace {
 
     bool g_FlightEnabled = false;
     bool g_PrevR3Pressed = false;
-    bool g_SdMounted     = false;
 
-    void WriteDebugLog(const char* msg) {
-        if (!g_SdMounted) {
-            if (R_SUCCEEDED(nn::fs::MountSdCardForDebug("sd"))) {
-                g_SdMounted = true;
-            } else {
-                return;
-            }
-        }
-        nn::fs::CreateFile("sd:/goku_debug.txt", 0);
-        nn::fs::FileHandle fh{};
-        if (R_SUCCEEDED(nn::fs::OpenFile(&fh, "sd:/goku_debug.txt", nn::fs::OpenMode_Write | nn::fs::OpenMode_Append))) {
-            int zero = 0;
-            nn::fs::WriteFile(fh, 0, msg, std::strlen(msg), zero);
-            nn::fs::CloseFile(fh);
-        }
+    void LogToZALog(const char* msg) {
+        svcOutputDebugString(msg, std::strlen(msg));
     }
 
     uintptr_t ResolveMainBase() {
-        // Primary: exlaunch's own relocated Main module info
         const uintptr_t exlMain = exl::util::GetModuleInfo(exl::util::ModuleIndex::Main).m_Total.m_Start;
         if (exlMain != 0) return exlMain;
-
-        // Fallback: standard ZA Recomp main module base (subsdk9 is at 0x7006200000, main is at 0x7000400000 or 0x7000200000)
-        return 0x7000400000ULL;
+        return 0x7000200000ULL;
     }
 
     uint64_t PollAllControllers() {
         uint64_t buttons = 0;
         const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
-        nn::hid::NpadBaseState states[4]{};
 
         for (uint32_t id : ids) {
-            if (nn::hid::GetNpadStates(reinterpret_cast<nn::hid::NpadFullKeyState*>(states), 1, id) > 0) {
-                buttons |= states[0].mButtons;
-            }
-            if (nn::hid::GetNpadStates(reinterpret_cast<nn::hid::NpadHandheldState*>(states), 1, id) > 0) {
-                buttons |= states[0].mButtons;
-            }
-            if (nn::hid::GetNpadStates(reinterpret_cast<nn::hid::NpadJoyDualState*>(states), 1, id) > 0) {
-                buttons |= states[0].mButtons;
-            }
+            nn::hid::NpadFullKeyState full{};
+            nn::hid::GetNpadState(&full, id);
+            buttons |= full.mButtons;
+
+            nn::hid::NpadHandheldState hand{};
+            nn::hid::GetNpadState(&hand, id);
+            buttons |= hand.mButtons;
+
+            nn::hid::NpadJoyDualState dual{};
+            nn::hid::GetNpadState(&dual, id);
+            buttons |= dual.mButtons;
         }
         return buttons;
     }
@@ -118,11 +106,11 @@ namespace {
 
         const uintptr_t mainBase = ResolveMainBase();
         char buf[160];
-        std::snprintf(buf, sizeof(buf), "Thread started! mainBase=0x%llx\r\n", static_cast<unsigned long long>(mainBase));
-        WriteDebugLog(buf);
+        std::snprintf(buf, sizeof(buf), "[GokuFlight] Ready! mainBase=0x%llx", static_cast<unsigned long long>(mainBase));
+        LogToZALog(buf);
 
         while (true) {
-            nn::os::SleepThread(2'000'000); // 2ms (~500 Hz) to outpace game gravity loop
+            nn::os::SleepThread(4'000'000); // 4ms (~250 Hz, zero HLE log spam)
 
             const uint64_t buttons = PollAllControllers();
 
@@ -130,9 +118,9 @@ namespace {
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
-                std::snprintf(buf, sizeof(buf), "Toggle R3 pressed! FlightEnabled=%d buttons=0x%llx\r\n",
+                std::snprintf(buf, sizeof(buf), "[GokuFlight] R3 toggled! enabled=%d buttons=0x%llx",
                               g_FlightEnabled ? 1 : 0, static_cast<unsigned long long>(buttons));
-                WriteDebugLog(buf);
+                LogToZALog(buf);
             }
             g_PrevR3Pressed = r3Down;
 

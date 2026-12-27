@@ -61,42 +61,12 @@ namespace {
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
 
-    struct PadInput {
-        uint64_t buttons;
-        float stickLX;
-        float stickLY;
-    };
-
     void LogToZALog(const char* msg) {
         svcOutputDebugString(msg, std::strlen(msg));
     }
 
     inline bool IsValidHeapPtr(uintptr_t addr) {
         return (addr >= 0x7100000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
-    }
-
-    void DumpTimerCandidates(uintptr_t p3) {
-        char buf[256];
-        // Scan p3 (+0x00 .. +0x200) for any active float timer between 0.05s and 3.50s
-        for (uintptr_t off = 0x0; off <= 0x200; off += 0x4) {
-            float val = *reinterpret_cast<float*>(p3 + off);
-            if (val > 0.05f && val < 3.50f) {
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] p3+0x%llx = %.3f",
-                              static_cast<unsigned long long>(off), static_cast<double>(val));
-                LogToZALog(buf);
-            }
-        }
-        uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
-        if (IsValidHeapPtr(statePtr)) {
-            for (uintptr_t off = 0x0; off <= 0x100; off += 0x4) {
-                float val = *reinterpret_cast<float*>(statePtr + off);
-                if (val > 0.05f && val < 3.50f) {
-                    std::snprintf(buf, sizeof(buf), "[GokuFlight] statePtr+0x%llx = %.3f",
-                                  static_cast<unsigned long long>(off), static_cast<double>(val));
-                    LogToZALog(buf);
-                }
-            }
-        }
     }
 
     uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase) {
@@ -116,45 +86,37 @@ namespace {
             uintptr_t p3 = *reinterpret_cast<uintptr_t*>(p2 + 0x3B0);
             if (!IsValidHeapPtr(p3)) continue;
 
-            float vel = *reinterpret_cast<float*>(p3 + 0xC4);
-            if (!(vel >= -100.0f && vel <= 100.0f)) continue;
-
-            g_CachedGlobalOffset = off;
-            return p3;
+            // Verify capsule dimensions (+0xB0 = 0.300f radius, +0xB4 = 1.550f height) so we lock the exact player struct every time
+            float radius = *reinterpret_cast<float*>(p3 + 0xB0);
+            float height = *reinterpret_cast<float*>(p3 + 0xB4);
+            if (radius > 0.25f && radius < 0.35f && height > 1.50f && height < 1.60f) {
+                g_CachedGlobalOffset = off;
+                return p3;
+            }
         }
 
         g_CachedGlobalOffset = 0;
         return 0;
     }
 
-    PadInput PollAllControllers() {
-        PadInput out{ 0, 0.0f, 0.0f };
+    uint64_t PollAllControllers() {
+        uint64_t buttons = 0;
         const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
-
-        auto merge = [&](const auto& st) {
-            out.buttons |= st.mButtons;
-            float lx = static_cast<float>(st.mAnalogStickLX) / 32767.0f;
-            float ly = static_cast<float>(st.mAnalogStickLY) / 32767.0f;
-            if (lx * lx + ly * ly > out.stickLX * out.stickLX + out.stickLY * out.stickLY) {
-                out.stickLX = lx;
-                out.stickLY = ly;
-            }
-        };
 
         for (uint32_t id : ids) {
             nn::hid::NpadFullKeyState full{};
             nn::hid::GetNpadState(&full, id);
-            merge(full);
+            buttons |= full.mButtons;
 
             nn::hid::NpadHandheldState hand{};
             nn::hid::GetNpadState(&hand, id);
-            merge(hand);
+            buttons |= hand.mButtons;
 
             nn::hid::NpadJoyDualState dual{};
             nn::hid::GetNpadState(&dual, id);
-            merge(dual);
+            buttons |= dual.mButtons;
         }
-        return out;
+        return buttons;
     }
 
     void FlightLoopThread(void*) {
@@ -164,25 +126,23 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] 3D Flight + Timer Scan ready");
+        LogToZALog("[GokuFlight] Final Flight Engine Ready (Timer Lock + Camera Steering)");
 
         while (true) {
             svcSleepThread(1'000'000); // 1ms (~1000 Hz)
 
-            const PadInput pad = PollAllControllers();
+            const uint64_t buttons = PollAllControllers();
 
             // Toggle Flight Mode on R3 (V key)
-            const bool r3Down = (pad.buttons & BTN_STICKR) != 0;
+            const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
-                // If pressing V while already midair, dump active float timers before toggling off
-                if (g_FlightEnabled) {
-                    uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase);
-                    if (IsValidHeapPtr(p3)) {
-                        DumpTimerCandidates(p3);
-                    }
-                }
                 g_FlightEnabled = !g_FlightEnabled;
-                if (g_FlightEnabled) g_CachedGlobalOffset = 0;
+                if (g_FlightEnabled) {
+                    g_CachedGlobalOffset = 0;
+                    LogToZALog("[GokuFlight] Flight ON");
+                } else {
+                    LogToZALog("[GokuFlight] Flight OFF");
+                }
             }
             g_PrevR3Pressed = r3Down;
 
@@ -195,31 +155,24 @@ namespace {
                 continue;
             }
 
-            // Preserve Roto-Glide bitmask properly when airborne (airState == 2 -> 0x40000000)
-            uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
-            if (IsValidHeapPtr(statePtr)) {
-                uint32_t* airState = reinterpret_cast<uint32_t*>(statePtr);
-                if (*airState == 2) {
-                    *airState = 0x40000000;
-                }
-            }
+            // 1. Lock the 3-second airborne void-out timer (+0x94 float) at 0.0f permanently
+            *reinterpret_cast<float*>(p3 + 0x94) = 0.0f;
 
-            const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;
-
-            // Lateral X (+0xC0) & Z (+0xC8) velocity from WASD / Left Stick so you can steer midair
-            if (pad.stickLX * pad.stickLX + pad.stickLY * pad.stickLY > 0.02f) {
-                *reinterpret_cast<float*>(p3 + 0xC0) = pad.stickLX * 18.0f * speedMult;
-                *reinterpret_cast<float*>(p3 + 0xC8) = -pad.stickLY * 18.0f * speedMult;
-            }
-
-            // Vertical Y (+0xC4) velocity: F = ascend, ` = descend, release = hover
+            // 2. Vertical velocity (+0xC4): F (B) = ascend, ` (ZL) = descend, release = hover
+            const float speedMult = (buttons & BTN_L) ? 2.5f : 1.0f;
             float* yVelocity = reinterpret_cast<float*>(p3 + 0xC4);
-            if (pad.buttons & BTN_B) {
+            if (buttons & BTN_B) {
                 *yVelocity = 25.0f * speedMult;
-            } else if (pad.buttons & BTN_ZL) {
+            } else if (buttons & BTN_ZL) {
                 *yVelocity = -25.0f * speedMult;
             } else {
                 *yVelocity = 0.55f;
+            }
+
+            // 3. Preserve natural camera-relative WASD steering (+0xC0 / +0xC8); boost smoothly only when holding L
+            if (buttons & BTN_L) {
+                *reinterpret_cast<float*>(p3 + 0xC0) *= 1.08f;
+                *reinterpret_cast<float*>(p3 + 0xC8) *= 1.08f;
             }
         }
     }

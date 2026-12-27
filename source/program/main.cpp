@@ -55,6 +55,9 @@ namespace nn::os {
 }
 
 namespace {
+    // Verified v2.0.2 (BID=B1F12FD919EAE86A) offsets from Restore Code & Moonjump
+    constexpr uintptr_t OFFSET_VERIFY_INST     = 0x00081BD0;
+    constexpr uint32_t  EXPECTED_VERIFY_INST   = 0x3D803000;
     constexpr uintptr_t OFFSET_PLAYER_BASE_PTR = 0x047D27A0;
 
     alignas(0x1000) uint8_t g_ThreadStack[0x4000];
@@ -62,20 +65,23 @@ namespace {
 
     bool g_FlightEnabled = false;
     bool g_PrevR3Pressed = false;
-    bool g_LoggedChain   = false;
 
     void LogToZALog(const char* msg) {
         svcOutputDebugString(msg, std::strlen(msg));
     }
 
     inline bool IsValidGuestPtr(uintptr_t addr) {
-        return (addr >= 0x7000000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
+        return (addr >= 0x7000000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x3) == 0);
     }
 
-    uintptr_t ResolveMainBase() {
-        const uintptr_t exlMain = exl::util::GetModuleInfo(exl::util::ModuleIndex::Main).m_Total.m_Start;
-        if (exlMain != 0) return exlMain;
-        return 0x7000000000ULL;
+    uintptr_t FindRealMainBase() {
+        // Scan ZA Recomp module slots (0x7000000000, 0x7000200000, 0x7000400000, etc.) for main's exact instruction signature
+        for (uintptr_t base = 0x7000000000ULL; base <= 0x7006000000ULL; base += 0x200000ULL) {
+            if (*reinterpret_cast<uint32_t*>(base + OFFSET_VERIFY_INST) == EXPECTED_VERIFY_INST) {
+                return base;
+            }
+        }
+        return 0;
     }
 
     uint64_t PollAllControllers() {
@@ -104,13 +110,13 @@ namespace {
         constexpr uint64_t BTN_L      = (1ULL << 6); // L button
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
-        const uintptr_t mainBase = ResolveMainBase();
-        char buf[200];
-        std::snprintf(buf, sizeof(buf), "[GokuFlight] Ready! mainBase=0x%llx", static_cast<unsigned long long>(mainBase));
+        const uintptr_t mainBase = FindRealMainBase();
+        char buf[220];
+        std::snprintf(buf, sizeof(buf), "[GokuFlight] Real mainBase=0x%llx", static_cast<unsigned long long>(mainBase));
         LogToZALog(buf);
 
         while (true) {
-            nn::os::SleepThread(4'000'000); // 4ms (~250 Hz)
+            nn::os::SleepThread(2'000'000); // 2ms (~500 Hz)
 
             const uint64_t buttons = PollAllControllers();
 
@@ -118,9 +124,18 @@ namespace {
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
-                g_LoggedChain = false;
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] R3 toggled! enabled=%d buttons=0x%llx",
-                              g_FlightEnabled ? 1 : 0, static_cast<unsigned long long>(buttons));
+
+                uintptr_t p0 = IsValidGuestPtr(mainBase + OFFSET_PLAYER_BASE_PTR) ? *reinterpret_cast<uintptr_t*>(mainBase + OFFSET_PLAYER_BASE_PTR) : 0;
+                uintptr_t p1 = IsValidGuestPtr(p0 + 0x248) ? *reinterpret_cast<uintptr_t*>(p0 + 0x248) : 0;
+                uintptr_t p2 = IsValidGuestPtr(p1 + 0x0)   ? *reinterpret_cast<uintptr_t*>(p1 + 0x0)   : 0;
+                uintptr_t p3 = IsValidGuestPtr(p2 + 0x3B0) ? *reinterpret_cast<uintptr_t*>(p2 + 0x3B0) : 0;
+
+                std::snprintf(buf, sizeof(buf), "[GokuFlight] R3=%d p0=0x%llx p1=0x%llx p2=0x%llx p3=0x%llx",
+                              g_FlightEnabled ? 1 : 0,
+                              static_cast<unsigned long long>(p0),
+                              static_cast<unsigned long long>(p1),
+                              static_cast<unsigned long long>(p2),
+                              static_cast<unsigned long long>(p3));
                 LogToZALog(buf);
             }
             g_PrevR3Pressed = r3Down;
@@ -129,36 +144,36 @@ namespace {
                 continue;
             }
 
-            // Safely walk [[[[main + 0x047D27A0] + 0x248] + 0x0] + 0x3B0] with strict range guards
-            uintptr_t p1 = *reinterpret_cast<uintptr_t*>(mainBase + OFFSET_PLAYER_BASE_PTR);
-            uintptr_t p2 = IsValidGuestPtr(p1) ? *reinterpret_cast<uintptr_t*>(p1 + 0x248) : 0;
-            uintptr_t p3 = IsValidGuestPtr(p2) ? *reinterpret_cast<uintptr_t*>(p2 + 0x0)   : 0;
-            uintptr_t p4 = IsValidGuestPtr(p3) ? *reinterpret_cast<uintptr_t*>(p3 + 0x3B0) : 0;
+            // Walk [[[[main + 0x047D27A0] + 0x248] + 0x0] + 0x3B0]
+            uintptr_t p0 = *reinterpret_cast<uintptr_t*>(mainBase + OFFSET_PLAYER_BASE_PTR);
+            if (!IsValidGuestPtr(p0)) continue;
 
-            if (!g_LoggedChain) {
-                g_LoggedChain = true;
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] Chain: p1=0x%llx p2=0x%llx p3=0x%llx p4=0x%llx",
-                              static_cast<unsigned long long>(p1),
-                              static_cast<unsigned long long>(p2),
-                              static_cast<unsigned long long>(p3),
-                              static_cast<unsigned long long>(p4));
-                LogToZALog(buf);
+            uintptr_t p1 = *reinterpret_cast<uintptr_t*>(p0 + 0x248);
+            if (!IsValidGuestPtr(p1)) continue;
+
+            uintptr_t p2 = *reinterpret_cast<uintptr_t*>(p1 + 0x0);
+            if (!IsValidGuestPtr(p2)) continue;
+
+            uintptr_t p3 = *reinterpret_cast<uintptr_t*>(p2 + 0x3B0);
+            if (!IsValidGuestPtr(p3)) continue;
+
+            // Exact Moonjump grounded-state spoof from cheat code:
+            // Read pointer at [p3 + 0x94]; if its uint32 == 2 (airborne), set to 0x40000000 to prevent 3s void-out
+            uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
+            if (IsValidGuestPtr(statePtr)) {
+                uint32_t* airState = reinterpret_cast<uint32_t*>(statePtr);
+                if (*airState == 2) {
+                    *airState = 0x40000000;
+                }
             }
 
-            if (!IsValidGuestPtr(p4)) {
-                continue;
-            }
-
-            // Reset airborne/fall state timer (+0x94) to defeat the 3-second void-out respawn
-            *reinterpret_cast<uint32_t*>(p4 + 0x94) = 0;
-
-            // Vertical velocity (+0xC4): F (B) = ascend, ` (ZL) = descend, release = hover
+            // Vertical velocity (+0xC4): F (B) = ascend (0x41200000 = 10.0f), ` (ZL) = descend, release = hover
             const float speedMult = (buttons & BTN_L) ? 2.5f : 1.0f;
-            float* yVelocity = reinterpret_cast<float*>(p4 + 0xC4);
+            float* yVelocity = reinterpret_cast<float*>(p3 + 0xC4);
             if (buttons & BTN_B) {
-                *yVelocity = 15.0f * speedMult;
+                *yVelocity = 12.0f * speedMult;
             } else if (buttons & BTN_ZL) {
-                *yVelocity = -15.0f * speedMult;
+                *yVelocity = -12.0f * speedMult;
             } else {
                 *yVelocity = 0.0f;
             }

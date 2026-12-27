@@ -69,7 +69,12 @@ namespace {
         return (addr >= 0x7100000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
     }
 
-    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase) {
+    struct PlayerStructs {
+        uintptr_t p2; // Character controller / state machine
+        uintptr_t p3; // Physics / velocity body
+    };
+
+    PlayerStructs ResolvePlayerStructs(uintptr_t mainBase) {
         const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x04500000ULL;
         const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x06170000ULL;
 
@@ -86,17 +91,28 @@ namespace {
             uintptr_t p3 = *reinterpret_cast<uintptr_t*>(p2 + 0x3B0);
             if (!IsValidHeapPtr(p3)) continue;
 
-            // Verify capsule dimensions (+0xB0 = 0.300f radius, +0xB4 = 1.550f height) so we lock the exact player struct every time
             float radius = *reinterpret_cast<float*>(p3 + 0xB0);
             float height = *reinterpret_cast<float*>(p3 + 0xB4);
             if (radius > 0.25f && radius < 0.35f && height > 1.50f && height < 1.60f) {
                 g_CachedGlobalOffset = off;
-                return p3;
+                return { p2, p3 };
             }
         }
 
         g_CachedGlobalOffset = 0;
-        return 0;
+        return { 0, 0 };
+    }
+
+    void DumpP2Timers(uintptr_t p2) {
+        char buf[160];
+        for (uintptr_t off = 0x0; off <= 0x400; off += 0x4) {
+            float val = *reinterpret_cast<float*>(p2 + off);
+            if (val > 0.40f && val < 3.20f) {
+                std::snprintf(buf, sizeof(buf), "[GokuFlight] p2+0x%llx = %.3f",
+                              static_cast<unsigned long long>(off), static_cast<double>(val));
+                LogToZALog(buf);
+            }
+        }
     }
 
     uint64_t PollAllControllers() {
@@ -126,7 +142,7 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Final Flight Engine Ready (Timer Lock + Camera Steering)");
+        LogToZALog("[GokuFlight] Working Liftoff Restored + p2 Timer Scan");
 
         while (true) {
             svcSleepThread(1'000'000); // 1ms (~1000 Hz)
@@ -136,13 +152,14 @@ namespace {
             // Toggle Flight Mode on R3 (V key)
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
-                g_FlightEnabled = !g_FlightEnabled;
                 if (g_FlightEnabled) {
-                    g_CachedGlobalOffset = 0;
-                    LogToZALog("[GokuFlight] Flight ON");
-                } else {
-                    LogToZALog("[GokuFlight] Flight OFF");
+                    PlayerStructs ps = ResolvePlayerStructs(mainBase);
+                    if (IsValidHeapPtr(ps.p2)) {
+                        DumpP2Timers(ps.p2);
+                    }
                 }
+                g_FlightEnabled = !g_FlightEnabled;
+                if (g_FlightEnabled) g_CachedGlobalOffset = 0;
             }
             g_PrevR3Pressed = r3Down;
 
@@ -150,29 +167,20 @@ namespace {
                 continue;
             }
 
-            uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase);
-            if (!IsValidHeapPtr(p3)) {
+            PlayerStructs ps = ResolvePlayerStructs(mainBase);
+            if (!IsValidHeapPtr(ps.p3)) {
                 continue;
             }
 
-            // 1. Lock the 3-second airborne void-out timer (+0x94 float) at 0.0f permanently
-            *reinterpret_cast<float*>(p3 + 0x94) = 0.0f;
-
-            // 2. Vertical velocity (+0xC4): F (B) = ascend, ` (ZL) = descend, release = hover
+            // Leave p3 + 0x94 completely untouched so liftoff & hover work smoothly!
             const float speedMult = (buttons & BTN_L) ? 2.5f : 1.0f;
-            float* yVelocity = reinterpret_cast<float*>(p3 + 0xC4);
+            float* yVelocity = reinterpret_cast<float*>(ps.p3 + 0xC4);
             if (buttons & BTN_B) {
                 *yVelocity = 25.0f * speedMult;
             } else if (buttons & BTN_ZL) {
                 *yVelocity = -25.0f * speedMult;
             } else {
                 *yVelocity = 0.55f;
-            }
-
-            // 3. Preserve natural camera-relative WASD steering (+0xC0 / +0xC8); boost smoothly only when holding L
-            if (buttons & BTN_L) {
-                *reinterpret_cast<float*>(p3 + 0xC0) *= 1.08f;
-                *reinterpret_cast<float*>(p3 + 0xC8) *= 1.08f;
             }
         }
     }

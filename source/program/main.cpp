@@ -65,47 +65,54 @@ namespace {
         svcOutputDebugString(msg, std::strlen(msg));
     }
 
-    inline bool IsValidGuestPtr(uintptr_t addr) {
-        return (addr >= 0x7000000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
+    // Strict heap filter: excludes main/mod/sdk static code/rodata (< 0x7100000000)
+    inline bool IsValidHeapPtr(uintptr_t addr) {
+        return (addr >= 0x7100000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
     }
 
-    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase, bool logCandidates) {
-        const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x03B00000ULL;
-        const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x06150000ULL;
-        int logged = 0;
+    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase, bool logMatches) {
+        // Scan .bss (0x04500000 .. 0x06170000) for live heap pointers (>= 0x7100000000)
+        const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x04500000ULL;
+        const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x06170000ULL;
+        uintptr_t bestP3 = 0;
 
         for (uintptr_t off = startOff; off <= endOff; off += 0x8) {
             uintptr_t p0 = *reinterpret_cast<uintptr_t*>(mainBase + off);
-            if (!IsValidGuestPtr(p0)) continue;
+            if (!IsValidHeapPtr(p0)) continue;
 
             uintptr_t p1 = *reinterpret_cast<uintptr_t*>(p0 + 0x248);
-            if (!IsValidGuestPtr(p1)) continue;
+            if (!IsValidHeapPtr(p1)) continue;
 
             uintptr_t p2 = *reinterpret_cast<uintptr_t*>(p1 + 0x0);
-            if (!IsValidGuestPtr(p2)) continue;
+            if (!IsValidHeapPtr(p2)) continue;
 
             uintptr_t p3 = *reinterpret_cast<uintptr_t*>(p2 + 0x3B0);
-            if (!IsValidGuestPtr(p3)) continue;
+            if (!IsValidHeapPtr(p3)) continue;
 
             float vel = *reinterpret_cast<float*>(p3 + 0xC4);
             if (!(vel >= -50.0f && vel <= 50.0f)) continue;
 
-            if (logCandidates && logged < 3) {
-                char cbuf[160];
-                std::snprintf(cbuf, sizeof(cbuf), "[GokuFlight] Candidate off=0x%llx p3=0x%llx vel=%.2f",
+            uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
+            if (logMatches) {
+                char cbuf[180];
+                std::snprintf(cbuf, sizeof(cbuf), "[GokuFlight] HeapMatch off=0x%llx p3=0x%llx statePtr=0x%llx vel=%.2f",
                               static_cast<unsigned long long>(off),
                               static_cast<unsigned long long>(p3),
+                              static_cast<unsigned long long>(statePtr),
                               static_cast<double>(vel));
                 LogToZALog(cbuf);
-                logged++;
             }
 
-            g_CachedGlobalOffset = off;
-            return p3;
+            if (bestP3 == 0) {
+                g_CachedGlobalOffset = off;
+                bestP3 = p3;
+            }
         }
 
-        g_CachedGlobalOffset = 0;
-        return 0;
+        if (bestP3 == 0) {
+            g_CachedGlobalOffset = 0;
+        }
+        return bestP3;
     }
 
     uint64_t PollAllControllers() {
@@ -136,7 +143,7 @@ namespace {
 
         const uintptr_t mainBase = 0x7000000000ULL;
         char buf[220];
-        LogToZALog("[GokuFlight] Full-BSS scan ready");
+        LogToZALog("[GokuFlight] Heap-only BSS scan ready");
 
         while (true) {
             svcSleepThread(4'000'000); // 4ms (~250 Hz)
@@ -147,6 +154,7 @@ namespace {
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
+                if (g_FlightEnabled) g_CachedGlobalOffset = 0; // Fresh scan on toggle ON
                 uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase, true);
                 std::snprintf(buf, sizeof(buf), "[GokuFlight] R3=%d foundOffset=0x%llx p3=0x%llx",
                               g_FlightEnabled ? 1 : 0,
@@ -161,13 +169,13 @@ namespace {
             }
 
             uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase, false);
-            if (!IsValidGuestPtr(p3)) {
+            if (!IsValidHeapPtr(p3)) {
                 continue;
             }
 
             // Defeat 3-second airborne void-out timer via [p3 + 0x94]
             uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
-            if (IsValidGuestPtr(statePtr)) {
+            if (IsValidHeapPtr(statePtr)) {
                 uint32_t* airState = reinterpret_cast<uint32_t*>(statePtr);
                 if (*airState == 2) {
                     *airState = 0x40000000;

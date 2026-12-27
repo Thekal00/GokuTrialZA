@@ -61,6 +61,8 @@ namespace {
     bool g_FlightEnabled = false;
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
+    uint32_t g_AirTicks = 0;
+    bool g_LoggedMidair = false;
 
     struct PadInput {
         uint64_t buttons;
@@ -77,6 +79,8 @@ namespace {
     }
 
     struct PlayerStructs {
+        uintptr_t p0;
+        uintptr_t p1;
         uintptr_t p2;
         uintptr_t p3;
     };
@@ -102,12 +106,26 @@ namespace {
             float height = *reinterpret_cast<float*>(p3 + 0xB4);
             if (radius > 0.25f && radius < 0.35f && height > 1.50f && height < 1.60f) {
                 g_CachedGlobalOffset = off;
-                return { p2, p3 };
+                return { p0, p1, p2, p3 };
             }
         }
 
         g_CachedGlobalOffset = 0;
-        return { 0, 0 };
+        return { 0, 0, 0, 0 };
+    }
+
+    void ScanStruct(const char* label, uintptr_t base, uintptr_t maxOff) {
+        if (!IsValidHeapPtr(base)) return;
+        char buf[160];
+        for (uintptr_t off = 0x0; off <= maxOff; off += 0x4) {
+            float val = *reinterpret_cast<float*>(base + off);
+            if (val > 0.15f && val < 3.20f && val != 0.300f && val != 0.500f && val != 0.550f &&
+                val != 0.800f && val != 1.000f && val != 1.550f && val != 2.000f) {
+                std::snprintf(buf, sizeof(buf), "[GokuFlight] TIMER_SCAN %s+0x%llx = %.4f",
+                              label, static_cast<unsigned long long>(off), static_cast<double>(val));
+                LogToZALog(buf);
+            }
+        }
     }
 
     PadInput PollAllControllers() {
@@ -147,10 +165,10 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Unlimited Flight Active (p2+0x84 & p2+0x1b0 Locked)");
+        LogToZALog("[GokuFlight] Ready (p3+0x94 0.5f Midair Clamp + Fast Scan)");
 
         while (true) {
-            svcSleepThread(1'000'000); // 1ms (~1000 Hz)
+            svcSleepThread(1'000'000); // ~1-3ms per tick
 
             const PadInput pad = PollAllControllers();
 
@@ -158,6 +176,8 @@ namespace {
             const bool r3Down = (pad.buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
+                g_AirTicks = 0;
+                g_LoggedMidair = false;
                 if (g_FlightEnabled) {
                     g_CachedGlobalOffset = 0;
                     LogToZALog("[GokuFlight] Flight ON");
@@ -172,13 +192,25 @@ namespace {
             }
 
             PlayerStructs ps = ResolvePlayerStructs(mainBase);
-            if (!IsValidHeapPtr(ps.p2) || !IsValidHeapPtr(ps.p3)) {
+            if (!IsValidHeapPtr(ps.p3)) {
                 continue;
             }
 
-            // Defeat 3-second airborne void-out timer (p2 + 0x84 fractional seconds & p2 + 0x1b0)
-            *reinterpret_cast<float*>(ps.p2 + 0x84)  = 0.0f;
-            *reinterpret_cast<float*>(ps.p2 + 0x1b0) = 0.0f;
+            // Clamp p3 + 0x94 at 0.5f once airborne so liftoff isn't blocked AND it never hits 3.0s!
+            float* airTimer = reinterpret_cast<float*>(ps.p3 + 0x94);
+            if (*airTimer > 0.50f) {
+                *airTimer = 0.50f;
+            }
+
+            // Backup scan at 350 ticks (~1.0s real time) across p0, p1, p2, p3
+            g_AirTicks++;
+            if (g_AirTicks >= 350 && !g_LoggedMidair) {
+                g_LoggedMidair = true;
+                ScanStruct("p0", ps.p0, 0x400);
+                ScanStruct("p1", ps.p1, 0x400);
+                ScanStruct("p2", ps.p2, 0x800);
+                ScanStruct("p3", ps.p3, 0x400);
+            }
 
             const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;
 

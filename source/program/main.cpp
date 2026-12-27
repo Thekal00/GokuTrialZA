@@ -65,16 +65,13 @@ namespace {
         svcOutputDebugString(msg, std::strlen(msg));
     }
 
-    // Strict heap filter: excludes main/mod/sdk static code/rodata (< 0x7100000000)
     inline bool IsValidHeapPtr(uintptr_t addr) {
         return (addr >= 0x7100000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
     }
 
-    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase, bool logMatches) {
-        // Scan .bss (0x04500000 .. 0x06170000) for live heap pointers (>= 0x7100000000)
+    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase, bool logStruct) {
         const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x04500000ULL;
         const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x06170000ULL;
-        uintptr_t bestP3 = 0;
 
         for (uintptr_t off = startOff; off <= endOff; off += 0x8) {
             uintptr_t p0 = *reinterpret_cast<uintptr_t*>(mainBase + off);
@@ -90,29 +87,32 @@ namespace {
             if (!IsValidHeapPtr(p3)) continue;
 
             float vel = *reinterpret_cast<float*>(p3 + 0xC4);
-            if (!(vel >= -50.0f && vel <= 50.0f)) continue;
+            if (!(vel >= -100.0f && vel <= 100.0f)) continue;
 
-            uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
-            if (logMatches) {
-                char cbuf[180];
-                std::snprintf(cbuf, sizeof(cbuf), "[GokuFlight] HeapMatch off=0x%llx p3=0x%llx statePtr=0x%llx vel=%.2f",
+            g_CachedGlobalOffset = off;
+
+            if (logStruct) {
+                uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
+                uint32_t airVal = IsValidHeapPtr(statePtr) ? *reinterpret_cast<uint32_t*>(statePtr) : 0;
+                char buf[240];
+                std::snprintf(buf, sizeof(buf),
+                              "[GokuFlight] Locked off=0x%llx p3=0x%llx airVal=0x%x | +B0=%.2f +B4=%.2f +B8=%.2f +C0=%.2f +C4=%.2f +C8=%.2f",
                               static_cast<unsigned long long>(off),
                               static_cast<unsigned long long>(p3),
-                              static_cast<unsigned long long>(statePtr),
-                              static_cast<double>(vel));
-                LogToZALog(cbuf);
+                              airVal,
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xB0)),
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xB4)),
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xB8)),
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xC0)),
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xC4)),
+                              static_cast<double>(*reinterpret_cast<float*>(p3 + 0xC8)));
+                LogToZALog(buf);
             }
-
-            if (bestP3 == 0) {
-                g_CachedGlobalOffset = off;
-                bestP3 = p3;
-            }
+            return p3;
         }
 
-        if (bestP3 == 0) {
-            g_CachedGlobalOffset = 0;
-        }
-        return bestP3;
+        g_CachedGlobalOffset = 0;
+        return 0;
     }
 
     uint64_t PollAllControllers() {
@@ -142,11 +142,10 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        char buf[220];
-        LogToZALog("[GokuFlight] Heap-only BSS scan ready");
+        LogToZALog("[GokuFlight] Smooth-lift flight loop ready");
 
         while (true) {
-            svcSleepThread(4'000'000); // 4ms (~250 Hz)
+            svcSleepThread(1'000'000); // 1ms (~1000 Hz) to outpace ground-snap & gravity
 
             const uint64_t buttons = PollAllControllers();
 
@@ -154,13 +153,8 @@ namespace {
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
-                if (g_FlightEnabled) g_CachedGlobalOffset = 0; // Fresh scan on toggle ON
-                uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase, true);
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] R3=%d foundOffset=0x%llx p3=0x%llx",
-                              g_FlightEnabled ? 1 : 0,
-                              static_cast<unsigned long long>(g_CachedGlobalOffset),
-                              static_cast<unsigned long long>(p3));
-                LogToZALog(buf);
+                if (g_FlightEnabled) g_CachedGlobalOffset = 0;
+                ResolvePlayerPhysicsStruct(mainBase, true);
             }
             g_PrevR3Pressed = r3Down;
 
@@ -173,24 +167,22 @@ namespace {
                 continue;
             }
 
-            // Defeat 3-second airborne void-out timer via [p3 + 0x94]
+            // Force gliding/grounded state continuously so gravity/ground-snap & 3s void-out stay disabled
             uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
             if (IsValidHeapPtr(statePtr)) {
-                uint32_t* airState = reinterpret_cast<uint32_t*>(statePtr);
-                if (*airState == 2) {
-                    *airState = 0x40000000;
-                }
+                *reinterpret_cast<uint32_t*>(statePtr) = 0x40000000;
             }
 
-            // Vertical velocity (+0xC4): F (B) = ascend, ` (ZL) = descend, release = hover
+            // Vertical velocity (+0xC4): stronger lift (25.0f) + hover (+0.55f counter-gravity)
             const float speedMult = (buttons & BTN_L) ? 2.5f : 1.0f;
             float* yVelocity = reinterpret_cast<float*>(p3 + 0xC4);
             if (buttons & BTN_B) {
-                *yVelocity = 15.0f * speedMult;
+                *yVelocity = 25.0f * speedMult;
             } else if (buttons & BTN_ZL) {
-                *yVelocity = -15.0f * speedMult;
+                *yVelocity = -25.0f * speedMult;
             } else {
-                *yVelocity = 0.0f;
+                // Slight positive offset counters single-frame gravity tick so he hovers cleanly
+                *yVelocity = 0.55f;
             }
         }
     }

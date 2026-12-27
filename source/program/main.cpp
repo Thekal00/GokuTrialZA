@@ -15,6 +15,8 @@ namespace nn::hid {
 
     using NpadFullKeyState = NpadBaseState;
     using NpadHandheldState = NpadBaseState;
+
+    void GetNpadState(NpadFullKeyState* outState, const uint32_t& npadId);
 }
 
 namespace {
@@ -22,17 +24,32 @@ namespace {
     constexpr uintptr_t OFFSET_PLAYER_MOVE_TICK = 0x00081BD0;
     constexpr uintptr_t OFFSET_PLAYER_BASE_PTR  = 0x047D27A0;
 
-    uint64_t g_LiveButtons    = 0;
-    bool     g_FlightEnabled  = false;
-    bool     g_PrevR3Pressed  = false;
+    uint64_t g_LiveButtons   = 0;
+    bool     g_HookedNpad    = false;
+    bool     g_FlightEnabled = false;
+    bool     g_PrevR3Pressed = false;
+
+    uint64_t GetCurrentButtons() {
+        if (g_HookedNpad && g_LiveButtons != 0) {
+            return g_LiveButtons;
+        }
+        uint64_t combined = g_LiveButtons;
+        const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
+        for (uint32_t id : ids) {
+            nn::hid::NpadFullKeyState state{};
+            nn::hid::GetNpadState(&state, id);
+            combined |= state.mButtons;
+        }
+        return combined;
+    }
 
     void ProcessFlightTick() {
-        const uint64_t buttons = g_LiveButtons;
+        const uint64_t buttons = GetCurrentButtons();
 
-        // Standard Switch NpadButton bitmasks
+        // Switch NpadButton bitmasks mapped to your keyboard keys
         constexpr uint64_t BTN_B      = (1ULL << 1); // F on your keyboard
         constexpr uint64_t BTN_STICKR = (1ULL << 5); // V on your keyboard (R3)
-        constexpr uint64_t BTN_L      = (1ULL << 6);
+        constexpr uint64_t BTN_L      = (1ULL << 6); // L button
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         // Toggle Flight Mode on R3 (V key)
@@ -72,7 +89,6 @@ namespace {
         }
     }
 
-    // Intercept the game's own nn::hid::GetNpadStates calls so we capture exact keyboard inputs
     HOOK_DEFINE_TRAMPOLINE(GetNpadStatesFullHook) {
         static int Callback(nn::hid::NpadFullKeyState* outStates, int count, const uint32_t& npadId) {
             int ret = Orig(outStates, count, npadId);
@@ -92,7 +108,13 @@ namespace {
 
 extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
-    GetNpadStatesFullHook::InstallAtSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj");
+
+    uintptr_t getNpadStatesAddr = 0;
+    if (R_SUCCEEDED(exl::reloc::GetSymbol(&getNpadStatesAddr, "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj")) && getNpadStatesAddr != 0) {
+        GetNpadStatesFullHook::InstallAtFuncPtr(reinterpret_cast<void*>(getNpadStatesAddr));
+        g_HookedNpad = true;
+    }
+
     PlayerMoveTickHook::InstallAtOffset(OFFSET_PLAYER_MOVE_TICK);
 }
 

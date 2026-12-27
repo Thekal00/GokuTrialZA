@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 
 namespace nn::hid {
     struct NpadFullKeyState {
@@ -61,6 +62,12 @@ namespace {
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
 
+    struct PadInput {
+        uint64_t buttons;
+        float stickLX;
+        float stickLY;
+    };
+
     void LogToZALog(const char* msg) {
         svcOutputDebugString(msg, std::strlen(msg));
     }
@@ -70,8 +77,8 @@ namespace {
     }
 
     struct PlayerStructs {
-        uintptr_t p2; // Character controller / state machine
-        uintptr_t p3; // Physics / velocity body
+        uintptr_t p2;
+        uintptr_t p3;
     };
 
     PlayerStructs ResolvePlayerStructs(uintptr_t mainBase) {
@@ -103,36 +110,34 @@ namespace {
         return { 0, 0 };
     }
 
-    void DumpP2Timers(uintptr_t p2) {
-        char buf[160];
-        for (uintptr_t off = 0x0; off <= 0x400; off += 0x4) {
-            float val = *reinterpret_cast<float*>(p2 + off);
-            if (val > 0.40f && val < 3.20f) {
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] p2+0x%llx = %.3f",
-                              static_cast<unsigned long long>(off), static_cast<double>(val));
-                LogToZALog(buf);
-            }
-        }
-    }
-
-    uint64_t PollAllControllers() {
-        uint64_t buttons = 0;
+    PadInput PollAllControllers() {
+        PadInput out{ 0, 0.0f, 0.0f };
         const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
+
+        auto merge = [&](const auto& st) {
+            out.buttons |= st.mButtons;
+            float lx = static_cast<float>(st.mAnalogStickLX) / 32767.0f;
+            float ly = static_cast<float>(st.mAnalogStickLY) / 32767.0f;
+            if (lx * lx + ly * ly > out.stickLX * out.stickLX + out.stickLY * out.stickLY) {
+                out.stickLX = lx;
+                out.stickLY = ly;
+            }
+        };
 
         for (uint32_t id : ids) {
             nn::hid::NpadFullKeyState full{};
             nn::hid::GetNpadState(&full, id);
-            buttons |= full.mButtons;
+            merge(full);
 
             nn::hid::NpadHandheldState hand{};
             nn::hid::GetNpadState(&hand, id);
-            buttons |= hand.mButtons;
+            merge(hand);
 
             nn::hid::NpadJoyDualState dual{};
             nn::hid::GetNpadState(&dual, id);
-            buttons |= dual.mButtons;
+            merge(dual);
         }
-        return buttons;
+        return out;
     }
 
     void FlightLoopThread(void*) {
@@ -142,24 +147,23 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Working Liftoff Restored + p2 Timer Scan");
+        LogToZALog("[GokuFlight] Unlimited Flight Active (p2+0x84 & p2+0x1b0 Locked)");
 
         while (true) {
             svcSleepThread(1'000'000); // 1ms (~1000 Hz)
 
-            const uint64_t buttons = PollAllControllers();
+            const PadInput pad = PollAllControllers();
 
             // Toggle Flight Mode on R3 (V key)
-            const bool r3Down = (buttons & BTN_STICKR) != 0;
+            const bool r3Down = (pad.buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
-                if (g_FlightEnabled) {
-                    PlayerStructs ps = ResolvePlayerStructs(mainBase);
-                    if (IsValidHeapPtr(ps.p2)) {
-                        DumpP2Timers(ps.p2);
-                    }
-                }
                 g_FlightEnabled = !g_FlightEnabled;
-                if (g_FlightEnabled) g_CachedGlobalOffset = 0;
+                if (g_FlightEnabled) {
+                    g_CachedGlobalOffset = 0;
+                    LogToZALog("[GokuFlight] Flight ON");
+                } else {
+                    LogToZALog("[GokuFlight] Flight OFF");
+                }
             }
             g_PrevR3Pressed = r3Down;
 
@@ -168,16 +172,34 @@ namespace {
             }
 
             PlayerStructs ps = ResolvePlayerStructs(mainBase);
-            if (!IsValidHeapPtr(ps.p3)) {
+            if (!IsValidHeapPtr(ps.p2) || !IsValidHeapPtr(ps.p3)) {
                 continue;
             }
 
-            // Leave p3 + 0x94 completely untouched so liftoff & hover work smoothly!
-            const float speedMult = (buttons & BTN_L) ? 2.5f : 1.0f;
+            // Defeat 3-second airborne void-out timer (p2 + 0x84 fractional seconds & p2 + 0x1b0)
+            *reinterpret_cast<float*>(ps.p2 + 0x84)  = 0.0f;
+            *reinterpret_cast<float*>(ps.p2 + 0x1b0) = 0.0f;
+
+            const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;
+
+            // Smooth camera-aligned lateral boost when steering with WASD
+            float* vx = reinterpret_cast<float*>(ps.p3 + 0xC0);
+            float* vz = reinterpret_cast<float*>(ps.p3 + 0xC8);
+            const float stickMag = std::sqrt(pad.stickLX * pad.stickLX + pad.stickLY * pad.stickLY);
+            if (stickMag > 0.1f) {
+                const float horizSpeed = std::sqrt((*vx) * (*vx) + (*vz) * (*vz));
+                if (horizSpeed > 0.05f && horizSpeed < (12.0f * speedMult)) {
+                    const float targetSpeed = 12.0f * speedMult;
+                    *vx = (*vx / horizSpeed) * targetSpeed;
+                    *vz = (*vz / horizSpeed) * targetSpeed;
+                }
+            }
+
+            // Vertical velocity (+0xC4): F = ascend, ` = descend, release = hover
             float* yVelocity = reinterpret_cast<float*>(ps.p3 + 0xC4);
-            if (buttons & BTN_B) {
+            if (pad.buttons & BTN_B) {
                 *yVelocity = 25.0f * speedMult;
-            } else if (buttons & BTN_ZL) {
+            } else if (pad.buttons & BTN_ZL) {
                 *yVelocity = -25.0f * speedMult;
             } else {
                 *yVelocity = 0.55f;

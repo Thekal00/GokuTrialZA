@@ -61,8 +61,6 @@ namespace {
     bool g_FlightEnabled = false;
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
-    uint32_t g_AirTicks = 0;
-    bool g_LoggedP1 = false;
 
     struct PadInput {
         uint64_t buttons;
@@ -79,8 +77,6 @@ namespace {
     }
 
     struct PlayerStructs {
-        uintptr_t p0;
-        uintptr_t p1;
         uintptr_t p2;
         uintptr_t p3;
     };
@@ -106,34 +102,28 @@ namespace {
             float height = *reinterpret_cast<float*>(p3 + 0xB4);
             if (radius > 0.25f && radius < 0.35f && height > 1.50f && height < 1.60f) {
                 g_CachedGlobalOffset = off;
-                return { p0, p1, p2, p3 };
+                return { p2, p3 };
             }
         }
 
         g_CachedGlobalOffset = 0;
-        return { 0, 0, 0, 0 };
+        return { 0, 0 };
     }
 
-    void DumpP1AndP2High(uintptr_t p1, uintptr_t p2) {
-        char buf[160];
-        if (IsValidHeapPtr(p1)) {
-            for (uintptr_t off = 0x0; off <= 0x600; off += 0x4) {
-                float val = *reinterpret_cast<float*>(p1 + off);
-                if (val > 1.50f && val < 2.95f && val != 2.000f) {
-                    std::snprintf(buf, sizeof(buf), "[GokuFlight] P1_SCAN p1+0x%llx = %.4f",
-                                  static_cast<unsigned long long>(off), static_cast<double>(val));
-                    LogToZALog(buf);
-                }
-            }
-        }
-        if (IsValidHeapPtr(p2)) {
-            for (uintptr_t off = 0x800; off <= 0xC00; off += 0x4) {
-                float val = *reinterpret_cast<float*>(p2 + off);
-                if (val > 1.50f && val < 2.95f && val != 2.000f) {
-                    std::snprintf(buf, sizeof(buf), "[GokuFlight] P2HI_SCAN p2+0x%llx = %.4f",
-                                  static_cast<unsigned long long>(off), static_cast<double>(val));
-                    LogToZALog(buf);
-                }
+    void DumpCoords(const char* label, uintptr_t base, uintptr_t maxOff) {
+        if (!IsValidHeapPtr(base)) return;
+        char buf[200];
+        for (uintptr_t off = 0x0; off <= maxOff; off += 0x4) {
+            float x = *reinterpret_cast<float*>(base + off);
+            float y = *reinterpret_cast<float*>(base + off + 4);
+            float z = *reinterpret_cast<float*>(base + off + 8);
+            if (std::fabs(x) > 10.0f && std::fabs(x) < 5000.0f &&
+                y > -50.0f && y < 500.0f &&
+                std::fabs(z) > 10.0f && std::fabs(z) < 5000.0f) {
+                std::snprintf(buf, sizeof(buf), "[GokuFlight] POS %s+0x%llx = (%.2f, %.2f, %.2f)",
+                              label, static_cast<unsigned long long>(off),
+                              static_cast<double>(x), static_cast<double>(y), static_cast<double>(z));
+                LogToZALog(buf);
             }
         }
     }
@@ -175,7 +165,7 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Smooth Climb Restored + p2+0x7e4 Lock + P1 Scan");
+        LogToZALog("[GokuFlight] Coord-Scan Ready");
 
         while (true) {
             svcSleepThread(1'000'000);
@@ -186,10 +176,11 @@ namespace {
             const bool r3Down = (pad.buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
-                g_AirTicks = 0;
-                g_LoggedP1 = false;
                 if (g_FlightEnabled) {
                     g_CachedGlobalOffset = 0;
+                    PlayerStructs ps = ResolvePlayerStructs(mainBase);
+                    DumpCoords("p2", ps.p2, 0x200);
+                    DumpCoords("p3", ps.p3, 0x200);
                     LogToZALog("[GokuFlight] Flight ON");
                 } else {
                     LogToZALog("[GokuFlight] Flight OFF");
@@ -202,44 +193,18 @@ namespace {
             }
 
             PlayerStructs ps = ResolvePlayerStructs(mainBase);
-            if (!IsValidHeapPtr(ps.p2) || !IsValidHeapPtr(ps.p3)) {
+            if (!IsValidHeapPtr(ps.p3)) {
                 continue;
-            }
-
-            // Leave p3 + 0x94 completely untouched so he climbs smoothly with zero ground-snap!
-            // Reset p2 + 0x7e4 (saw 0.1504 -> 1.2375 midair)
-            *reinterpret_cast<float*>(ps.p2 + 0x7e4) = 0.0f;
-
-            // At ~2.2 seconds of continuous climb (135 ticks), log any 1.50..2.95s timer in p1 or p2+0x800..0xC00
-            if (pad.buttons & BTN_B) {
-                g_AirTicks++;
-            }
-            if (g_AirTicks >= 135 && !g_LoggedP1) {
-                g_LoggedP1 = true;
-                DumpP1AndP2High(ps.p1, ps.p2);
             }
 
             const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;
 
-            // Smooth camera-aligned lateral boost when steering with WASD
-            float* vx = reinterpret_cast<float*>(ps.p3 + 0xC0);
-            float* vz = reinterpret_cast<float*>(ps.p3 + 0xC8);
-            const float stickMag = std::sqrt(pad.stickLX * pad.stickLX + pad.stickLY * pad.stickLY);
-            if (stickMag > 0.1f) {
-                const float horizSpeed = std::sqrt((*vx) * (*vx) + (*vz) * (*vz));
-                if (horizSpeed > 0.05f && horizSpeed < (12.0f * speedMult)) {
-                    const float targetSpeed = 12.0f * speedMult;
-                    *vx = (*vx / horizSpeed) * targetSpeed;
-                    *vz = (*vz / horizSpeed) * targetSpeed;
-                }
-            }
-
             // Vertical velocity (+0xC4): F = ascend, ` = descend, release = hover
             float* yVelocity = reinterpret_cast<float*>(ps.p3 + 0xC4);
             if (pad.buttons & BTN_B) {
-                *yVelocity = 25.0f * speedMult;
+                *yVelocity = 30.0f * speedMult;
             } else if (pad.buttons & BTN_ZL) {
-                *yVelocity = -25.0f * speedMult;
+                *yVelocity = -30.0f * speedMult;
             } else {
                 *yVelocity = 0.55f;
             }

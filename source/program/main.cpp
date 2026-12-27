@@ -15,34 +15,19 @@ namespace nn::hid {
 
     using NpadFullKeyState = NpadBaseState;
     using NpadHandheldState = NpadBaseState;
+    using NpadJoyDualState = NpadBaseState;
 
-    void GetNpadState(NpadFullKeyState* outState, const uint32_t& npadId);
     int GetNpadStates(NpadFullKeyState* outStates, int count, const uint32_t& npadId);
 }
 
 namespace {
-    // Verified v2.0.2 (BID=BCE5D5393B5AA3A8) main module offsets
-    constexpr uintptr_t OFFSET_PLAYER_MOVE_TICK = 0x00081BD0;
-    constexpr uintptr_t OFFSET_PLAYER_BASE_PTR  = 0x047D27A0;
+    // Verified v2.0.2 (BID=BCE5D5393B5AA3A8) player base pointer
+    constexpr uintptr_t OFFSET_PLAYER_BASE_PTR = 0x047D27A0;
 
-    uint64_t g_LiveButtons   = 0;
-    bool     g_FlightEnabled = false;
-    bool     g_PrevR3Pressed = false;
+    bool g_FlightEnabled = false;
+    bool g_PrevR3Pressed = false;
 
-    uint64_t GetCurrentButtons() {
-        uint64_t combined = g_LiveButtons;
-        const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
-        for (uint32_t id : ids) {
-            nn::hid::NpadFullKeyState state{};
-            nn::hid::GetNpadState(&state, id);
-            combined |= state.mButtons;
-        }
-        return combined;
-    }
-
-    void ProcessFlightTick() {
-        const uint64_t buttons = GetCurrentButtons();
-
+    void ProcessFlightTick(uint64_t buttons) {
         // Switch NpadButton bitmasks mapped to your keyboard keys
         constexpr uint64_t BTN_B      = (1ULL << 1); // F on your keyboard
         constexpr uint64_t BTN_STICKR = (1ULL << 5); // V on your keyboard (R3)
@@ -90,15 +75,9 @@ namespace {
         static int Callback(nn::hid::NpadFullKeyState* outStates, int count, const uint32_t& npadId) {
             int ret = Orig(outStates, count, npadId);
             if (ret > 0 && outStates != nullptr) {
-                g_LiveButtons = outStates[0].mButtons;
+                ProcessFlightTick(outStates[0].mButtons);
             }
             return ret;
-        }
-    };
-
-    HOOK_DEFINE_INLINE(PlayerMoveTickHook) {
-        static void Callback(exl::hook::InlineCtx* ctx) {
-            ProcessFlightTick();
         }
     };
 }
@@ -106,7 +85,6 @@ namespace {
 extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
     GetNpadStatesFullHook::InstallAtFuncPtr(nn::hid::GetNpadStates);
-    PlayerMoveTickHook::InstallAtOffset(OFFSET_PLAYER_MOVE_TICK);
 }
 
 extern "C" NORETURN void exl_exception_handler(void* info) {

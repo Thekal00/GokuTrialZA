@@ -1,42 +1,114 @@
 #include "lib.hpp"
+#include "nn/hid.hpp"
+#include <cstring>
 
-/* Define hook StubCopyright. Trampoline indicates the original function should be kept. */
-/* HOOK_DEFINE_REPLACE can be used if the original function does not need to be kept. */
-HOOK_DEFINE_TRAMPOLINE(StubCopyright) {
+namespace {
+    // Verified v2.0.2 (BID=BCE5D5393B5AA3A8) main module offsets
+    constexpr uintptr_t OFFSET_PLAYER_MOVE_TICK = 0x00081BD0;
+    constexpr uintptr_t OFFSET_MOVE_SPEED       = 0x0119E200;
+    constexpr uintptr_t OFFSET_WALL_CLIP        = 0x000840D0;
+    constexpr uintptr_t OFFSET_PLAYER_BASE_PTR  = 0x047D27A0;
 
-    /* Define the callback for when the function is called. Don't forget to make it static and name it Callback. */
-    static void Callback(bool enabled) {
+    // Original vs Patched ARM64 machine instructions from v2.0.2 cheat DB
+    constexpr uint32_t ORIG_MOVE_SPEED = 0x1E2E1000;
+    constexpr uint32_t FAST_MOVE_SPEED = 0x1E241000; // 8x Speed
 
-        /* Call the original function, with the argument always being false. */
-        Orig(false);
+    constexpr uint32_t ORIG_WALL_CLIP  = 0xBD414002;
+    constexpr uint32_t PASS_WALL_CLIP  = 0x1E3E1002; // Walk through Walls
+
+    bool g_FlightEnabled = false;
+    bool g_PrevR3Pressed = false;
+    bool g_BoostActive   = false;
+
+    void PatchMainInstruction(uintptr_t offset, uint32_t instruction) {
+        exl::patch::CodePatcher p(offset);
+        p.Write(instruction);
     }
 
-};
+    uint64_t ReadButtons() {
+        nn::hid::NpadFullKeyState fullState{};
+        nn::hid::GetNpadState(&fullState, nn::hid::NpadId::No1);
+        if (fullState.mAttributes.isBitSet(nn::hid::NpadAttribute::IsConnected)) {
+            return fullState.mButtons.mData;
+        }
+        nn::hid::NpadHandheldState handState{};
+        nn::hid::GetNpadState(&handState, nn::hid::NpadId::Handheld);
+        return handState.mButtons.mData;
+    }
 
+    void UpdateFlightState() {
+        const uint64_t buttons = ReadButtons();
 
-/* Declare function to dynamic link with. */
-namespace nn::oe {
-    void SetCopyrightVisibility(bool);
-};
+        // Bitmasks for standard Switch NpadButton flags
+        constexpr uint64_t BTN_B     = (1ULL << 1);
+        constexpr uint64_t BTN_STICKR= (1ULL << 5); // R3
+        constexpr uint64_t BTN_L     = (1ULL << 6);
+        constexpr uint64_t BTN_ZL    = (1ULL << 8);
 
-extern "C" void exl_main(void* x0, void* x1) {
-    /* Setup hooking environment. */
-    exl::hook::Initialize();
+        const bool r3Down = (buttons & BTN_STICKR) != 0;
+        if (r3Down && !g_PrevR3Pressed) {
+            g_FlightEnabled = !g_FlightEnabled;
+            if (!g_FlightEnabled && g_BoostActive) {
+                PatchMainInstruction(OFFSET_MOVE_SPEED, ORIG_MOVE_SPEED);
+                PatchMainInstruction(OFFSET_WALL_CLIP, ORIG_WALL_CLIP);
+                g_BoostActive = false;
+            }
+        }
+        g_PrevR3Pressed = r3Down;
 
-    /* Install the hook at the provided function pointer. Function type is checked against the callback function. */
-    StubCopyright::InstallAtFuncPtr(nn::oe::SetCopyrightVisibility);
+        if (!g_FlightEnabled) {
+            return;
+        }
 
-    /* Alternative install funcs: */
-    /* InstallAtPtr takes an absolute address as a uintptr_t. */
-    /* InstallAtOffset takes an offset into the main module. */
+        // Toggle 8x speed + wall clip only while holding L
+        const bool lDown = (buttons & BTN_L) != 0;
+        if (lDown && !g_BoostActive) {
+            PatchMainInstruction(OFFSET_MOVE_SPEED, FAST_MOVE_SPEED);
+            PatchMainInstruction(OFFSET_WALL_CLIP, PASS_WALL_CLIP);
+            g_BoostActive = true;
+        } else if (!lDown && g_BoostActive) {
+            PatchMainInstruction(OFFSET_MOVE_SPEED, ORIG_MOVE_SPEED);
+            PatchMainInstruction(OFFSET_WALL_CLIP, ORIG_WALL_CLIP);
+            g_BoostActive = false;
+        }
 
-    /*
-    For sysmodules/applets, you have to call the entrypoint when ready
-    exl::hook::CallTargetEntrypoint(x0, x1);
-    */
+        // Resolve player physics struct: [[[[main + 0x047D27A0] + 0x248] + 0x0] + 0x3B0]
+        const uintptr_t mainBase = exl::util::GetMainModuleInfo().m_Total.m_Start;
+        uintptr_t ptr = *reinterpret_cast<uintptr_t*>(mainBase + OFFSET_PLAYER_BASE_PTR);
+        if (!ptr) return;
+        ptr = *reinterpret_cast<uintptr_t*>(ptr + 0x248);
+        if (!ptr) return;
+        ptr = *reinterpret_cast<uintptr_t*>(ptr + 0x0);
+        if (!ptr) return;
+        ptr = *reinterpret_cast<uintptr_t*>(ptr + 0x3B0);
+        if (!ptr) return;
+
+        // Reset airborne/fall state timer (+0x94) to defeat the 3-second void-out respawn
+        *reinterpret_cast<uint32_t*>(ptr + 0x94) = 0;
+
+        // Control vertical velocity (+0xC4): B = ascend, ZL = descend, release = hover
+        float* yVelocity = reinterpret_cast<float*>(ptr + 0xC4);
+        if (buttons & BTN_B) {
+            *yVelocity = 10.0f;
+        } else if (buttons & BTN_ZL) {
+            *yVelocity = -10.0f;
+        } else {
+            *yVelocity = 0.0f;
+        }
+    }
+
+    HOOK_DEFINE_INLINE(PlayerMoveTickHook) {
+        static void Callback(exl::hook::InlineCtx* ctx) {
+            UpdateFlightState();
+        }
+    };
 }
 
-extern "C" NORETURN void exl_exception_entry() {
-    /* Note: this is only applicable in the context of applets/sysmodules. */
-    EXL_ABORT("Default exception handler called!");
+extern "C" void exl_main(void* x0, void* x1) {
+    exl::hook::Initialize();
+    PlayerMoveTickHook::InstallAtOffset(OFFSET_PLAYER_MOVE_TICK);
+}
+
+extern "C" NORETURN void exl_exception_handler(exl::xtd::ExceptionDump* dump) {
+    EXL_ABORT(0x420);
 }

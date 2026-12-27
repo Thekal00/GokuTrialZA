@@ -131,6 +131,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     PlayerMoveTickHook::InstallAtOffset(OFFSET_PLAYER_MOVE_TICK);
 }
 
-extern "C" NORETURN void exl_exception_handler(exl::xtd::ExceptionDump* dump) {
+extern "C" NORETURN void exl_exception_handler(void* info) {
     EXL_ABORT(0x420);
 }
+

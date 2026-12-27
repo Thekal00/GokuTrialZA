@@ -17,6 +17,7 @@ namespace nn::hid {
     using NpadHandheldState = NpadBaseState;
 
     void GetNpadState(NpadFullKeyState* outState, const uint32_t& npadId);
+    int GetNpadStates(NpadFullKeyState* outStates, int count, const uint32_t& npadId);
 }
 
 namespace {
@@ -25,14 +26,10 @@ namespace {
     constexpr uintptr_t OFFSET_PLAYER_BASE_PTR  = 0x047D27A0;
 
     uint64_t g_LiveButtons   = 0;
-    bool     g_HookedNpad    = false;
     bool     g_FlightEnabled = false;
     bool     g_PrevR3Pressed = false;
 
     uint64_t GetCurrentButtons() {
-        if (g_HookedNpad && g_LiveButtons != 0) {
-            return g_LiveButtons;
-        }
         uint64_t combined = g_LiveButtons;
         const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
         for (uint32_t id : ids) {
@@ -108,13 +105,7 @@ namespace {
 
 extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
-
-    uintptr_t getNpadStatesAddr = 0;
-    if (R_SUCCEEDED(exl::reloc::GetSymbol(&getNpadStatesAddr, "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj")) && getNpadStatesAddr != 0) {
-        GetNpadStatesFullHook::InstallAtFuncPtr(reinterpret_cast<void*>(getNpadStatesAddr));
-        g_HookedNpad = true;
-    }
-
+    GetNpadStatesFullHook::InstallAtFuncPtr(nn::hid::GetNpadStates);
     PlayerMoveTickHook::InstallAtOffset(OFFSET_PLAYER_MOVE_TICK);
 }
 

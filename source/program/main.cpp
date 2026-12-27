@@ -1,6 +1,28 @@
 #include "lib.hpp"
-#include "nn/hid.hpp"
-#include <cstring>
+#include <cstdint>
+
+namespace nn::hid {
+    struct NpadId {
+        static constexpr uint32_t No1 = 0x0;
+        static constexpr uint32_t Handheld = 0x20;
+    };
+
+    struct NpadBaseState {
+        int64_t mSamplingNumber;
+        uint64_t mButtons;
+        int32_t mAnalogStickLX;
+        int32_t mAnalogStickLY;
+        int32_t mAnalogStickRX;
+        int32_t mAnalogStickRY;
+        uint32_t mAttributes;
+        uint32_t _pad;
+    };
+
+    using NpadFullKeyState = NpadBaseState;
+    using NpadHandheldState = NpadBaseState;
+
+    void GetNpadState(NpadFullKeyState* outState, const uint32_t& npadId);
+}
 
 namespace {
     // Verified v2.0.2 (BID=BCE5D5393B5AA3A8) main module offsets
@@ -28,22 +50,22 @@ namespace {
     uint64_t ReadButtons() {
         nn::hid::NpadFullKeyState fullState{};
         nn::hid::GetNpadState(&fullState, nn::hid::NpadId::No1);
-        if (fullState.mAttributes.isBitSet(nn::hid::NpadAttribute::IsConnected)) {
-            return fullState.mButtons.mData;
+        if (fullState.mAttributes & 0x1) { // IsConnected
+            return fullState.mButtons;
         }
         nn::hid::NpadHandheldState handState{};
         nn::hid::GetNpadState(&handState, nn::hid::NpadId::Handheld);
-        return handState.mButtons.mData;
+        return handState.mButtons;
     }
 
     void UpdateFlightState() {
         const uint64_t buttons = ReadButtons();
 
-        // Bitmasks for standard Switch NpadButton flags
-        constexpr uint64_t BTN_B     = (1ULL << 1);
-        constexpr uint64_t BTN_STICKR= (1ULL << 5); // R3
-        constexpr uint64_t BTN_L     = (1ULL << 6);
-        constexpr uint64_t BTN_ZL    = (1ULL << 8);
+        // Standard Switch NpadButton bitmasks
+        constexpr uint64_t BTN_B      = (1ULL << 1);
+        constexpr uint64_t BTN_STICKR = (1ULL << 5); // R3
+        constexpr uint64_t BTN_L      = (1ULL << 6);
+        constexpr uint64_t BTN_ZL     = (1ULL << 8);
 
         const bool r3Down = (buttons & BTN_STICKR) != 0;
         if (r3Down && !g_PrevR3Pressed) {

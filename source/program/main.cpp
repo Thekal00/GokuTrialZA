@@ -69,10 +69,10 @@ namespace {
         return (addr >= 0x7000000000ULL) && (addr < 0x7800000000ULL) && ((addr & 0x7ULL) == 0);
     }
 
-    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase) {
-        // Scan .bss around 0x047D27A0 (0x04700000 .. 0x04900000) to auto-locate B1F12FD919EAE86A's exact player base pointer
-        const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x04700000ULL;
-        const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x04900000ULL;
+    uintptr_t ResolvePlayerPhysicsStruct(uintptr_t mainBase, bool logCandidates) {
+        const uintptr_t startOff = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x03B00000ULL;
+        const uintptr_t endOff   = (g_CachedGlobalOffset != 0) ? g_CachedGlobalOffset : 0x06150000ULL;
+        int logged = 0;
 
         for (uintptr_t off = startOff; off <= endOff; off += 0x8) {
             uintptr_t p0 = *reinterpret_cast<uintptr_t*>(mainBase + off);
@@ -87,9 +87,18 @@ namespace {
             uintptr_t p3 = *reinterpret_cast<uintptr_t*>(p2 + 0x3B0);
             if (!IsValidGuestPtr(p3)) continue;
 
-            // Verify [p3 + 0x94] is also a valid pointer (matches Moonjump pointer chain)
-            uintptr_t statePtr = *reinterpret_cast<uintptr_t*>(p3 + 0x94);
-            if (!IsValidGuestPtr(statePtr)) continue;
+            float vel = *reinterpret_cast<float*>(p3 + 0xC4);
+            if (!(vel >= -50.0f && vel <= 50.0f)) continue;
+
+            if (logCandidates && logged < 3) {
+                char cbuf[160];
+                std::snprintf(cbuf, sizeof(cbuf), "[GokuFlight] Candidate off=0x%llx p3=0x%llx vel=%.2f",
+                              static_cast<unsigned long long>(off),
+                              static_cast<unsigned long long>(p3),
+                              static_cast<double>(vel));
+                LogToZALog(cbuf);
+                logged++;
+            }
 
             g_CachedGlobalOffset = off;
             return p3;
@@ -127,10 +136,10 @@ namespace {
 
         const uintptr_t mainBase = 0x7000000000ULL;
         char buf[220];
-        LogToZALog("[GokuFlight] Thread active (svcSleepThread)");
+        LogToZALog("[GokuFlight] Full-BSS scan ready");
 
         while (true) {
-            svcSleepThread(4'000'000); // Raw SVC sleep (4ms, zero HLE log spam)
+            svcSleepThread(4'000'000); // 4ms (~250 Hz)
 
             const uint64_t buttons = PollAllControllers();
 
@@ -138,7 +147,7 @@ namespace {
             const bool r3Down = (buttons & BTN_STICKR) != 0;
             if (r3Down && !g_PrevR3Pressed) {
                 g_FlightEnabled = !g_FlightEnabled;
-                uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase);
+                uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase, true);
                 std::snprintf(buf, sizeof(buf), "[GokuFlight] R3=%d foundOffset=0x%llx p3=0x%llx",
                               g_FlightEnabled ? 1 : 0,
                               static_cast<unsigned long long>(g_CachedGlobalOffset),
@@ -151,7 +160,7 @@ namespace {
                 continue;
             }
 
-            uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase);
+            uintptr_t p3 = ResolvePlayerPhysicsStruct(mainBase, false);
             if (!IsValidGuestPtr(p3)) {
                 continue;
             }

@@ -10,14 +10,18 @@ jobs:
     container:
       image: devkitpro/devkita64:latest
 
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITARM: /opt/devkitpro/devkitARM
+      DEVKITPPC: /opt/devkitpro/devkitPPC
+      PATH: /opt/devkitpro/devkitA64/bin:/opt/devkitpro/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Compile subsdk9
-        run: |
-          source /etc/profile.d/devkit-env.sh
-          make -j$(nproc)
+        run: make -j$(nproc)
 
       - name: Upload subsdk9 artifact
         uses: actions/upload-artifact@v4

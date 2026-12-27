@@ -61,6 +61,7 @@ namespace {
     bool g_FlightEnabled = false;
     bool g_PrevR3Pressed = false;
     uintptr_t g_CachedGlobalOffset = 0;
+    float g_TargetY = 0.0f;
 
     struct PadInput {
         uint64_t buttons;
@@ -110,24 +111,6 @@ namespace {
         return { 0, 0 };
     }
 
-    void DumpCoords(const char* label, uintptr_t base, uintptr_t maxOff) {
-        if (!IsValidHeapPtr(base)) return;
-        char buf[200];
-        for (uintptr_t off = 0x0; off <= maxOff; off += 0x4) {
-            float x = *reinterpret_cast<float*>(base + off);
-            float y = *reinterpret_cast<float*>(base + off + 4);
-            float z = *reinterpret_cast<float*>(base + off + 8);
-            if (std::fabs(x) > 10.0f && std::fabs(x) < 5000.0f &&
-                y > -50.0f && y < 500.0f &&
-                std::fabs(z) > 10.0f && std::fabs(z) < 5000.0f) {
-                std::snprintf(buf, sizeof(buf), "[GokuFlight] POS %s+0x%llx = (%.2f, %.2f, %.2f)",
-                              label, static_cast<unsigned long long>(off),
-                              static_cast<double>(x), static_cast<double>(y), static_cast<double>(z));
-                LogToZALog(buf);
-            }
-        }
-    }
-
     PadInput PollAllControllers() {
         PadInput out{ 0, 0.0f, 0.0f };
         const uint32_t ids[] = { 0x0, 0x1, 0x2, 0x3, 0x20 };
@@ -165,7 +148,7 @@ namespace {
         constexpr uint64_t BTN_ZL     = (1ULL << 8); // ` on your keyboard
 
         const uintptr_t mainBase = 0x7000000000ULL;
-        LogToZALog("[GokuFlight] Coord-Scan Ready");
+        LogToZALog("[GokuFlight] Direct Y-Coordinate Flight Ready (p3+0x94)");
 
         while (true) {
             svcSleepThread(1'000'000);
@@ -179,9 +162,11 @@ namespace {
                 if (g_FlightEnabled) {
                     g_CachedGlobalOffset = 0;
                     PlayerStructs ps = ResolvePlayerStructs(mainBase);
-                    DumpCoords("p2", ps.p2, 0x200);
-                    DumpCoords("p3", ps.p3, 0x200);
-                    LogToZALog("[GokuFlight] Flight ON");
+                    if (IsValidHeapPtr(ps.p3)) {
+                        // Lock onto current Y altitude (p3 + 0x94)
+                        g_TargetY = *reinterpret_cast<float*>(ps.p3 + 0x94);
+                    }
+                    LogToZALog("[GokuFlight] Flight ON (Y-Pos Locked)");
                 } else {
                     LogToZALog("[GokuFlight] Flight OFF");
                 }
@@ -199,14 +184,33 @@ namespace {
 
             const float speedMult = (pad.buttons & BTN_L) ? 2.5f : 1.0f;
 
-            // Vertical velocity (+0xC4): F = ascend, ` = descend, release = hover
-            float* yVelocity = reinterpret_cast<float*>(ps.p3 + 0xC4);
+            // Adjust target Y altitude directly: F = ascend, ` = descend, release = rock-solid hover
             if (pad.buttons & BTN_B) {
-                *yVelocity = 30.0f * speedMult;
+                g_TargetY += 0.35f * speedMult;
             } else if (pad.buttons & BTN_ZL) {
-                *yVelocity = -30.0f * speedMult;
-            } else {
-                *yVelocity = 0.55f;
+                g_TargetY -= 0.35f * speedMult;
+            }
+
+            // Write target Y directly to player world Y (p3 + 0x94) & mirror (p2 + 0x84)
+            *reinterpret_cast<float*>(ps.p3 + 0x94) = g_TargetY;
+            if (IsValidHeapPtr(ps.p2)) {
+                *reinterpret_cast<float*>(ps.p2 + 0x84) = g_TargetY;
+            }
+
+            // Keep vertical velocity at 0.0f so gravity/falling state never engages
+            *reinterpret_cast<float*>(ps.p3 + 0xC4) = 0.0f;
+
+            // Smooth camera-aligned lateral boost when steering with WASD
+            float* vx = reinterpret_cast<float*>(ps.p3 + 0xC0);
+            float* vz = reinterpret_cast<float*>(ps.p3 + 0xC8);
+            const float stickMag = std::sqrt(pad.stickLX * pad.stickLX + pad.stickLY * pad.stickLY);
+            if (stickMag > 0.1f) {
+                const float horizSpeed = std::sqrt((*vx) * (*vx) + (*vz) * (*vz));
+                if (horizSpeed > 0.05f && horizSpeed < (12.0f * speedMult)) {
+                    const float targetSpeed = 12.0f * speedMult;
+                    *vx = (*vx / horizSpeed) * targetSpeed;
+                    *vz = (*vz / horizSpeed) * targetSpeed;
+                }
             }
         }
     }

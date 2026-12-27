@@ -132,6 +132,7 @@ extern "C" void exl_main(void* x0, void* x1) {
 }
 
 extern "C" NORETURN void exl_exception_handler(void* info) {
-    EXL_ABORT(0x420);
+    EXL_ABORT("Exception");
 }
+
 
